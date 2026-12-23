@@ -1,0 +1,12 @@
+# No logins in here. They come from the container's environment, and go2rtc
+# shows them as *** in its log.
+app:
+  modules: [rtsp, nest]           # nothing else runs: no web page, API or WebRTC
+log:
+  format: json                    # the plain format loses warnings that contain a masked login
+rtsp:
+  # Docker's internal address, so the streams stay off the home network
+  listen: "${NEST_LISTEN:172.17.0.1:18554}"
+streams:
+  front_door: ${NEST_FRONT_DOOR}
+  front_gate: ${NEST_FRONT_GATE}

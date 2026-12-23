@@ -1,0 +1,1035 @@
+diff --git a/pkg/nest/api.go b/pkg/nest/api.go
+index 4e9e4db..8a0ebf2 100644
+--- a/pkg/nest/api.go
++++ b/pkg/nest/api.go
+@@ -4,6 +4,7 @@ import (
+ 	"bytes"
+ 	"encoding/json"
+ 	"errors"
++	"io"
+ 	"net/http"
+ 	"net/url"
+ 	"strings"
+@@ -11,22 +12,42 @@ import (
+ 	"time"
+ )
+ 
++// API holds the OAuth token for one set of credentials. NewAPI caches and
++// shares it between every stream that uses those credentials, so nothing
++// stream-specific may live here - that belongs in Stream.
+ type API struct {
+ 	Token     string
+ 	ExpiresAt time.Time
+ 
+-	StreamProjectID string
+-	StreamDeviceID  string
+-	StreamExpiresAt time.Time
++	// credentials, to renew the token of a stream that outlives it
++	clientID, clientSecret, refresh string
++
++	mu sync.Mutex // guards Token and ExpiresAt
++}
++
++// Stream is the state Google hands back for one live stream on one device.
++type Stream struct {
++	ProjectID string
++	DeviceID  string
++	ExpiresAt time.Time
+ 
+ 	// WebRTC
+-	StreamSessionID string
++	MediaSessionID string
+ 
+ 	// RTSP
+ 	StreamToken          string
+ 	StreamExtensionToken string
++}
+ 
+-	extendTimer *time.Timer
++// wrongStatus includes Google's error body, which is the only place the
++// actual reason (device offline, session unknown, ...) is reported.
++func wrongStatus(res *http.Response) error {
++	body, _ := io.ReadAll(io.LimitReader(res.Body, 512))
++	msg := "nest: wrong status: " + res.Status
++	if s := strings.TrimSpace(string(body)); s != "" {
++		msg += ": " + s
++	}
++	return errors.New(msg)
+ }
+ 
+ type Auth struct {
+@@ -49,8 +70,10 @@ func NewAPI(clientID, clientSecret, refreshToken string) (*API, error) {
+ 	key := clientID + ":" + clientSecret + ":" + refreshToken
+ 	now := time.Now()
+ 
+-	if api := cache[key]; api != nil && now.Before(api.ExpiresAt) {
+-		return api, nil
++	if api := cache[key]; api != nil {
++		if _, expiresAt := api.current(); now.Before(expiresAt) {
++			return api, nil
++		}
+ 	}
+ 
+ 	data := url.Values{
+@@ -60,7 +83,7 @@ func NewAPI(clientID, clientSecret, refreshToken string) (*API, error) {
+ 		"refresh_token": []string{refreshToken},
+ 	}
+ 
+-	client := &http.Client{Timeout: time.Second * 5000}
++	client := &http.Client{Timeout: 5 * time.Second}
+ 	res, err := client.PostForm("https://www.googleapis.com/oauth2/v4/token", data)
+ 	if err != nil {
+ 		return nil, err
+@@ -85,6 +108,8 @@ func NewAPI(clientID, clientSecret, refreshToken string) (*API, error) {
+ 	api := &API{
+ 		Token:     resv.AccessToken,
+ 		ExpiresAt: now.Add(resv.ExpiresIn * time.Second),
++
++		clientID: clientID, clientSecret: clientSecret, refresh: refreshToken,
+ 	}
+ 
+ 	cache[key] = api
+@@ -99,9 +124,9 @@ func (a *API) GetDevices(projectID string) ([]DeviceInfo, error) {
+ 		return nil, err
+ 	}
+ 
+-	req.Header.Set("Authorization", "Bearer "+a.Token)
++	a.authorize(req)
+ 
+-	client := &http.Client{Timeout: time.Second * 5000}
++	client := &http.Client{Timeout: 5 * time.Second}
+ 	res, err := client.Do(req)
+ 	if err != nil {
+ 		return nil, err
+@@ -149,7 +174,7 @@ func (a *API) GetDevices(projectID string) ([]DeviceInfo, error) {
+ 	return devices, nil
+ }
+ 
+-func (a *API) ExchangeSDP(projectID, deviceID, offer string) (string, error) {
++func (a *API) ExchangeSDP(projectID, deviceID, offer string) (string, *Stream, error) {
+ 	var reqv struct {
+ 		Command string `json:"command"`
+ 		Params  struct {
+@@ -161,7 +186,7 @@ func (a *API) ExchangeSDP(projectID, deviceID, offer string) (string, error) {
+ 
+ 	b, err := json.Marshal(reqv)
+ 	if err != nil {
+-		return "", err
++		return "", nil, err
+ 	}
+ 
+ 	uri := "https://smartdevicemanagement.googleapis.com/v1/enterprises/" +
+@@ -173,15 +198,15 @@ func (a *API) ExchangeSDP(projectID, deviceID, offer string) (string, error) {
+ 	for attempt := 0; attempt < maxRetries; attempt++ {
+ 		req, err := http.NewRequest("POST", uri, bytes.NewReader(b))
+ 		if err != nil {
+-			return "", err
++			return "", nil, err
+ 		}
+ 
+-		req.Header.Set("Authorization", "Bearer "+a.Token)
++		a.authorize(req)
+ 
+-		client := &http.Client{Timeout: time.Second * 5000}
++		client := &http.Client{Timeout: 5 * time.Second}
+ 		res, err := client.Do(req)
+ 		if err != nil {
+-			return "", err
++			return "", nil, err
+ 		}
+ 
+ 		// Handle 409 (Conflict), 429 (Too Many Requests), and 401 (Unauthorized)
+@@ -190,7 +215,7 @@ func (a *API) ExchangeSDP(projectID, deviceID, offer string) (string, error) {
+ 			if attempt < maxRetries-1 {
+ 				// Get new token from Google
+ 				if err := a.refreshToken(); err != nil {
+-					return "", err
++					return "", nil, err
+ 				}
+ 				time.Sleep(retryDelay)
+ 				retryDelay *= 2 // exponential backoff
+@@ -201,7 +226,7 @@ func (a *API) ExchangeSDP(projectID, deviceID, offer string) (string, error) {
+ 		defer res.Body.Close()
+ 
+ 		if res.StatusCode != 200 {
+-			return "", errors.New("nest: wrong status: " + res.Status)
++			return "", nil, wrongStatus(res)
+ 		}
+ 
+ 		var resv struct {
+@@ -213,56 +238,53 @@ func (a *API) ExchangeSDP(projectID, deviceID, offer string) (string, error) {
+ 		}
+ 
+ 		if err = json.NewDecoder(res.Body).Decode(&resv); err != nil {
+-			return "", err
++			return "", nil, err
+ 		}
+ 
+-		a.StreamProjectID = projectID
+-		a.StreamDeviceID = deviceID
+-		a.StreamSessionID = resv.Results.MediaSessionID
+-		a.StreamExpiresAt = resv.Results.ExpiresAt
++		stream := &Stream{
++			ProjectID:      projectID,
++			DeviceID:       deviceID,
++			ExpiresAt:      resv.Results.ExpiresAt,
++			MediaSessionID: resv.Results.MediaSessionID,
++		}
+ 
+-		return resv.Results.Answer, nil
++		return resv.Results.Answer, stream, nil
+ 	}
+ 
+-	return "", errors.New("nest: max retries exceeded")
++	return "", nil, errors.New("nest: max retries exceeded")
+ }
+ 
+ func (a *API) refreshToken() error {
+-	// Get the cached API with matching token to get credentials
+-	var refreshKey string
+-	cacheMu.Lock()
+-	for key, api := range cache {
+-		if api.Token == a.Token {
+-			refreshKey = key
+-			break
+-		}
+-	}
+-	cacheMu.Unlock()
+-
+-	if refreshKey == "" {
+-		return errors.New("nest: unable to find cached credentials")
+-	}
+-
+-	// Parse credentials from cache key
+-	parts := strings.Split(refreshKey, ":")
+-	if len(parts) != 3 {
+-		return errors.New("nest: invalid cache key format")
+-	}
+-	clientID, clientSecret, refreshToken := parts[0], parts[1], parts[2]
+-
+ 	// Get new API instance which will refresh the token
+-	newAPI, err := NewAPI(clientID, clientSecret, refreshToken)
++	newAPI, err := NewAPI(a.clientID, a.clientSecret, a.refresh)
+ 	if err != nil {
+ 		return err
+ 	}
+ 
+ 	// Update current API with new token
+-	a.Token = newAPI.Token
+-	a.ExpiresAt = newAPI.ExpiresAt
++	if newAPI != a {
++		token, expiresAt := newAPI.current()
++		a.mu.Lock()
++		a.Token, a.ExpiresAt = token, expiresAt
++		a.mu.Unlock()
++	}
+ 	return nil
+ }
+ 
+-func (a *API) ExtendStream() error {
++func (a *API) current() (token string, expiresAt time.Time) {
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	return a.Token, a.ExpiresAt
++}
++
++func (a *API) authorize(req *http.Request) {
++	token, _ := a.current()
++	req.Header.Set("Authorization", "Bearer "+token)
++}
++
++// ExtendStream asks Google for another five minutes and updates the stream's
++// expiry and tokens in place.
++func (a *API) ExtendStream(stream *Stream) error {
+ 	var reqv struct {
+ 		Command string `json:"command"`
+ 		Params  struct {
+@@ -271,14 +293,14 @@ func (a *API) ExtendStream() error {
+ 		} `json:"params"`
+ 	}
+ 
+-	if a.StreamToken != "" {
++	if stream.StreamToken != "" {
+ 		// RTSP
+ 		reqv.Command = "sdm.devices.commands.CameraLiveStream.ExtendRtspStream"
+-		reqv.Params.StreamExtensionToken = a.StreamExtensionToken
++		reqv.Params.StreamExtensionToken = stream.StreamExtensionToken
+ 	} else {
+ 		// WebRTC
+ 		reqv.Command = "sdm.devices.commands.CameraLiveStream.ExtendWebRtcStream"
+-		reqv.Params.MediaSessionID = a.StreamSessionID
++		reqv.Params.MediaSessionID = stream.MediaSessionID
+ 	}
+ 
+ 	b, err := json.Marshal(reqv)
+@@ -287,47 +309,76 @@ func (a *API) ExtendStream() error {
+ 	}
+ 
+ 	uri := "https://smartdevicemanagement.googleapis.com/v1/enterprises/" +
+-		a.StreamProjectID + "/devices/" + a.StreamDeviceID + ":executeCommand"
+-	req, err := http.NewRequest("POST", uri, bytes.NewReader(b))
+-	if err != nil {
+-		return err
+-	}
++		stream.ProjectID + "/devices/" + stream.DeviceID + ":executeCommand"
+ 
+-	req.Header.Set("Authorization", "Bearer "+a.Token)
++	// a stream outlives the hour-long access token, so refresh once on 401
++	for attempt := 0; ; attempt++ {
++		req, err := http.NewRequest("POST", uri, bytes.NewReader(b))
++		if err != nil {
++			return err
++		}
+ 
+-	client := &http.Client{Timeout: time.Second * 5000}
+-	res, err := client.Do(req)
+-	if err != nil {
+-		return err
+-	}
+-	defer res.Body.Close()
++		a.authorize(req)
+ 
+-	if res.StatusCode != 200 {
+-		return errors.New("nest: wrong status: " + res.Status)
+-	}
++		client := &http.Client{Timeout: 5 * time.Second}
++		res, err := client.Do(req)
++		if err != nil {
++			return err
++		}
+ 
+-	var resv struct {
+-		Results struct {
+-			ExpiresAt            time.Time `json:"expiresAt"`
+-			MediaSessionID       string    `json:"mediaSessionId"`
+-			StreamExtensionToken string    `json:"streamExtensionToken"`
+-			StreamToken          string    `json:"streamToken"`
+-		} `json:"results"`
+-	}
++		if res.StatusCode == 401 && attempt == 0 {
++			res.Body.Close()
++			if err = a.refreshToken(); err != nil {
++				return err
++			}
++			continue
++		}
+ 
+-	if err = json.NewDecoder(res.Body).Decode(&resv); err != nil {
+-		return err
+-	}
++		defer res.Body.Close()
+ 
+-	a.StreamSessionID = resv.Results.MediaSessionID
+-	a.StreamExpiresAt = resv.Results.ExpiresAt
+-	a.StreamExtensionToken = resv.Results.StreamExtensionToken
+-	a.StreamToken = resv.Results.StreamToken
++		if res.StatusCode != 200 {
++			return wrongStatus(res)
++		}
+ 
+-	return nil
++		var resv struct {
++			Results struct {
++				ExpiresAt            time.Time `json:"expiresAt"`
++				MediaSessionID       string    `json:"mediaSessionId"`
++				StreamExtensionToken string    `json:"streamExtensionToken"`
++				StreamToken          string    `json:"streamToken"`
++			} `json:"results"`
++		}
++
++		if err = json.NewDecoder(res.Body).Decode(&resv); err != nil {
++			return err
++		}
++
++		stream.ExpiresAt = resv.Results.ExpiresAt
++		if resv.Results.MediaSessionID != "" {
++			stream.MediaSessionID = resv.Results.MediaSessionID
++		}
++		if resv.Results.StreamExtensionToken != "" {
++			stream.StreamExtensionToken = resv.Results.StreamExtensionToken
++		}
++		if resv.Results.StreamToken != "" {
++			stream.StreamToken = resv.Results.StreamToken
++		}
++
++		return nil
++	}
+ }
+ 
+-func (a *API) GenerateRtspStream(projectID, deviceID string) (string, error) {
++// keepAlive extends the stream a minute before each expiry, from Start until Stop.
++func (a *API) keepAlive(stream *Stream) *session {
++	return &session{lead: time.Minute, extend: func() (time.Time, error) {
++		if err := a.ExtendStream(stream); err != nil {
++			return time.Time{}, err
++		}
++		return stream.ExpiresAt, nil
++	}}
++}
++
++func (a *API) GenerateRtspStream(projectID, deviceID string) (string, *Stream, error) {
+ 	var reqv struct {
+ 		Command string   `json:"command"`
+ 		Params  struct{} `json:"params"`
+@@ -336,26 +387,27 @@ func (a *API) GenerateRtspStream(projectID, deviceID string) (string, error) {
+ 
+ 	b, err := json.Marshal(reqv)
+ 	if err != nil {
+-		return "", err
++		return "", nil, err
+ 	}
+ 
+ 	uri := "https://smartdevicemanagement.googleapis.com/v1/enterprises/" +
+ 		projectID + "/devices/" + deviceID + ":executeCommand"
+ 	req, err := http.NewRequest("POST", uri, bytes.NewReader(b))
+ 	if err != nil {
+-		return "", err
++		return "", nil, err
+ 	}
+ 
+-	req.Header.Set("Authorization", "Bearer "+a.Token)
++	a.authorize(req)
+ 
+-	client := &http.Client{Timeout: time.Second * 5000}
++	client := &http.Client{Timeout: 5 * time.Second}
+ 	res, err := client.Do(req)
+ 	if err != nil {
+-		return "", err
++		return "", nil, err
+ 	}
++	defer res.Body.Close()
+ 
+ 	if res.StatusCode != 200 {
+-		return "", errors.New("nest: wrong status: " + res.Status)
++		return "", nil, wrongStatus(res)
+ 	}
+ 
+ 	var resv struct {
+@@ -368,24 +420,26 @@ func (a *API) GenerateRtspStream(projectID, deviceID string) (string, error) {
+ 	}
+ 
+ 	if err = json.NewDecoder(res.Body).Decode(&resv); err != nil {
+-		return "", err
++		return "", nil, err
+ 	}
+ 
+ 	if _, ok := resv.Results.StreamURLs["rtspUrl"]; !ok {
+-		return "", errors.New("nest: failed to generate rtsp url")
++		return "", nil, errors.New("nest: failed to generate rtsp url")
+ 	}
+ 
+-	a.StreamProjectID = projectID
+-	a.StreamDeviceID = deviceID
+-	a.StreamToken = resv.Results.StreamToken
+-	a.StreamExtensionToken = resv.Results.StreamExtensionToken
+-	a.StreamExpiresAt = resv.Results.ExpiresAt
++	stream := &Stream{
++		ProjectID:            projectID,
++		DeviceID:             deviceID,
++		ExpiresAt:            resv.Results.ExpiresAt,
++		StreamToken:          resv.Results.StreamToken,
++		StreamExtensionToken: resv.Results.StreamExtensionToken,
++	}
+ 
+-	return resv.Results.StreamURLs["rtspUrl"], nil
++	return resv.Results.StreamURLs["rtspUrl"], stream, nil
+ }
+ 
+-func (a *API) StopRTSPStream() error {
+-	if a.StreamProjectID == "" || a.StreamDeviceID == "" {
++func (a *API) StopRTSPStream(stream *Stream) error {
++	if stream == nil || stream.ProjectID == "" || stream.DeviceID == "" {
+ 		return errors.New("nest: tried to stop rtsp stream without a project or device ID")
+ 	}
+ 
+@@ -396,7 +450,7 @@ func (a *API) StopRTSPStream() error {
+ 		} `json:"params"`
+ 	}
+ 	reqv.Command = "sdm.devices.commands.CameraLiveStream.StopRtspStream"
+-	reqv.Params.StreamExtensionToken = a.StreamExtensionToken
++	reqv.Params.StreamExtensionToken = stream.StreamExtensionToken
+ 
+ 	b, err := json.Marshal(reqv)
+ 	if err != nil {
+@@ -404,29 +458,25 @@ func (a *API) StopRTSPStream() error {
+ 	}
+ 
+ 	uri := "https://smartdevicemanagement.googleapis.com/v1/enterprises/" +
+-		a.StreamProjectID + "/devices/" + a.StreamDeviceID + ":executeCommand"
++		stream.ProjectID + "/devices/" + stream.DeviceID + ":executeCommand"
+ 	req, err := http.NewRequest("POST", uri, bytes.NewReader(b))
+ 	if err != nil {
+ 		return err
+ 	}
+ 
+-	req.Header.Set("Authorization", "Bearer "+a.Token)
++	a.authorize(req)
+ 
+-	client := &http.Client{Timeout: time.Second * 5000}
++	client := &http.Client{Timeout: 5 * time.Second}
+ 	res, err := client.Do(req)
+ 	if err != nil {
+ 		return err
+ 	}
++	defer res.Body.Close()
+ 
+ 	if res.StatusCode != 200 {
+-		return errors.New("nest: wrong status: " + res.Status)
++		return wrongStatus(res)
+ 	}
+ 
+-	a.StreamProjectID = ""
+-	a.StreamDeviceID = ""
+-	a.StreamExtensionToken = ""
+-	a.StreamToken = ""
+-
+ 	return nil
+ }
+ 
+@@ -463,24 +513,3 @@ type Device struct {
+ 		DisplayName string `json:"displayName"`
+ 	} `json:"parentRelations"`
+ }
+-
+-func (a *API) StartExtendStreamTimer() {
+-	if a.extendTimer != nil {
+-		return
+-	}
+-
+-	a.extendTimer = time.NewTimer(time.Until(a.StreamExpiresAt) - time.Minute)
+-	go func() {
+-		<-a.extendTimer.C
+-		if err := a.ExtendStream(); err != nil {
+-			return
+-		}
+-	}()
+-}
+-
+-func (a *API) StopExtendStreamTimer() {
+-	if a.extendTimer != nil {
+-		a.extendTimer.Stop()
+-		a.extendTimer = nil
+-	}
+-}
+diff --git a/pkg/nest/client.go b/pkg/nest/client.go
+index 6a57091..679e978 100644
+--- a/pkg/nest/client.go
++++ b/pkg/nest/client.go
+@@ -13,13 +13,17 @@ import (
+ )
+ 
+ type WebRTCClient struct {
+-	conn *webrtc.Conn
+-	api  *API
++	conn      *webrtc.Conn
++	api       *API
++	stream    *Stream
++	keepalive *session
+ }
+ 
+ type RTSPClient struct {
+-	conn *rtsp.Conn
+-	api  *API
++	conn      *rtsp.Conn
++	api       *API
++	stream    *Stream
++	keepalive *session
+ }
+ 
+ func Dial(rawURL string) (core.Producer, error) {
+@@ -83,12 +87,12 @@ func (c *WebRTCClient) AddTrack(media *core.Media, codec *core.Codec, track *cor
+ }
+ 
+ func (c *WebRTCClient) Start() error {
+-	c.api.StartExtendStreamTimer()
++	c.keepalive.Start(c.stream.ExpiresAt)
+ 	return c.conn.Start()
+ }
+ 
+ func (c *WebRTCClient) Stop() error {
+-	c.api.StopExtendStreamTimer()
++	c.keepalive.Stop()
+ 	return c.conn.Stop()
+ }
+ 
+@@ -133,7 +137,7 @@ func rtcConn(nestAPI *API, rawURL, projectID, deviceID string) (*WebRTCClient, e
+ 		}
+ 
+ 		// 4. Exchange SDP via Hass
+-		answer, err := nestAPI.ExchangeSDP(projectID, deviceID, offer)
++		answer, stream, err := nestAPI.ExchangeSDP(projectID, deviceID, offer)
+ 		if err != nil {
+ 			lastErr = err
+ 			if attempt < maxRetries-1 {
+@@ -149,14 +153,14 @@ func rtcConn(nestAPI *API, rawURL, projectID, deviceID string) (*WebRTCClient, e
+ 			return nil, err
+ 		}
+ 
+-		return &WebRTCClient{conn: conn, api: nestAPI}, nil
++		return &WebRTCClient{conn: conn, api: nestAPI, stream: stream, keepalive: nestAPI.keepAlive(stream)}, nil
+ 	}
+ 
+ 	return nil, lastErr
+ }
+ 
+ func rtspConn(nestAPI *API, rawURL, projectID, deviceID string) (*RTSPClient, error) {
+-	rtspURL, err := nestAPI.GenerateRtspStream(projectID, deviceID)
++	rtspURL, stream, err := nestAPI.GenerateRtspStream(projectID, deviceID)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -169,7 +173,7 @@ func rtspConn(nestAPI *API, rawURL, projectID, deviceID string) (*RTSPClient, er
+ 		return nil, err
+ 	}
+ 
+-	return &RTSPClient{conn: rtspClient, api: nestAPI}, nil
++	return &RTSPClient{conn: rtspClient, api: nestAPI, stream: stream, keepalive: nestAPI.keepAlive(stream)}, nil
+ }
+ 
+ func (c *RTSPClient) GetMedias() []*core.Media {
+@@ -182,13 +186,13 @@ func (c *RTSPClient) GetTrack(media *core.Media, codec *core.Codec) (*core.Recei
+ }
+ 
+ func (c *RTSPClient) Start() error {
+-	c.api.StartExtendStreamTimer()
++	c.keepalive.Start(c.stream.ExpiresAt)
+ 	return c.conn.Start()
+ }
+ 
+ func (c *RTSPClient) Stop() error {
+-	c.api.StopRTSPStream()
+-	c.api.StopExtendStreamTimer()
++	c.keepalive.Stop()
++	_ = c.api.StopRTSPStream(c.stream)
+ 	return c.conn.Stop()
+ }
+ 
+diff --git a/pkg/nest/google_test.go b/pkg/nest/google_test.go
+new file mode 100644
+index 0000000..508a669
+--- /dev/null
++++ b/pkg/nest/google_test.go
+@@ -0,0 +1,241 @@
++package nest
++
++import (
++	"bufio"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/AlexxIT/go2rtc/pkg/core"
++)
++
++// fakeGoogle answers the Device Access API and hands out URLs of a local
++// RTSP server, so the tests go through the real Dial, Start and Stop.
++type fakeGoogle struct {
++	rtsp string
++	life time.Duration
++
++	mu     sync.Mutex
++	seq    int
++	tokens int
++	valid  string   // the only access token that is accepted
++	calls  []string // "<device> <command> <extension token>"
++}
++
++func (g *fakeGoogle) RoundTrip(req *http.Request) (*http.Response, error) {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++
++	answer := func(code int, v any) (*http.Response, error) {
++		b, _ := json.Marshal(v)
++		return &http.Response{
++			StatusCode: code, Status: http.StatusText(code), Request: req,
++			Header: http.Header{}, Body: io.NopCloser(strings.NewReader(string(b))),
++		}, nil
++	}
++
++	if strings.HasSuffix(req.URL.Path, "/token") {
++		g.tokens++
++		g.valid = fmt.Sprintf("access%d", g.tokens)
++		return answer(200, map[string]any{"access_token": g.valid, "expires_in": 3600})
++	}
++
++	if req.Header.Get("Authorization") != "Bearer "+g.valid {
++		return answer(401, nil)
++	}
++
++	var body struct {
++		Command string
++		Params  struct{ StreamExtensionToken string }
++	}
++	_ = json.NewDecoder(req.Body).Decode(&body)
++
++	command := body.Command[strings.LastIndexByte(body.Command, '.')+1:]
++	_, device, _ := strings.Cut(req.URL.Path, "/devices/")
++	device, _, _ = strings.Cut(device, ":")
++	g.calls = append(g.calls, device+" "+command+" "+body.Params.StreamExtensionToken)
++
++	g.seq++
++	token := fmt.Sprintf("%s-ext%d", device, g.seq)
++	return answer(200, map[string]any{"results": map[string]any{
++		"streamUrls":           map[string]string{"rtspUrl": g.rtsp},
++		"streamToken":          token,
++		"streamExtensionToken": token,
++		"expiresAt":            time.Now().Add(g.life),
++	}})
++}
++
++func (g *fakeGoogle) find(prefix string) (found []string) {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	for _, call := range g.calls {
++		if strings.HasPrefix(call, prefix) {
++			found = append(found, call)
++		}
++	}
++	return
++}
++
++func newFakeGoogle(t *testing.T) *fakeGoogle {
++	t.Helper()
++
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	go func() {
++		for {
++			conn, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			go serveRTSP(conn)
++		}
++	}()
++
++	// the stream becomes due for an extension 100 ms after every grant
++	g := &fakeGoogle{rtsp: "rtsp://" + ln.Addr().String() + "/live", life: time.Minute + 100*time.Millisecond}
++
++	old := http.DefaultTransport
++	http.DefaultTransport = g
++	cache = map[string]*API{}
++	t.Cleanup(func() {
++		http.DefaultTransport = old
++		_ = ln.Close()
++	})
++	return g
++}
++
++func serveRTSP(conn net.Conn) {
++	defer conn.Close()
++	const sdp = "v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:track1\r\n"
++
++	rd := bufio.NewReader(conn)
++	var method, cseq string
++	for {
++		line, err := rd.ReadString('\n')
++		if err != nil {
++			return
++		}
++		line = strings.TrimSpace(line)
++		switch {
++		case method == "":
++			method, _, _ = strings.Cut(line, " ")
++		case strings.HasPrefix(strings.ToLower(line), "cseq:"):
++			cseq = strings.TrimSpace(line[5:])
++		case line == "":
++			res := "RTSP/1.0 200 OK\r\nCSeq: " + cseq + "\r\nSession: 1\r\n"
++			switch method {
++			case "DESCRIBE":
++				res += fmt.Sprintf("Content-Type: application/sdp\r\nContent-Length: %d\r\n\r\n%s", len(sdp), sdp)
++			case "SETUP":
++				res += "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n"
++			default:
++				res += "\r\n"
++			}
++			_, _ = conn.Write([]byte(res))
++			method = ""
++		}
++	}
++}
++
++// play dials a doorbell and starts it, the way a go2rtc producer does.
++func play(t *testing.T, device string) core.Producer {
++	t.Helper()
++	prod, err := Dial("nest:?client_id=id&client_secret=secret&refresh_token=refresh&project_id=project&device_id=" + device + "&protocols=RTSP")
++	if err != nil {
++		t.Fatal(err)
++	}
++	media := prod.GetMedias()[0]
++	if _, err = prod.GetTrack(media, media.Codecs[0]); err != nil {
++		t.Fatal(err)
++	}
++	go func() { _ = prod.Start() }()
++	time.Sleep(50 * time.Millisecond)
++	return prod
++}
++
++func TestEveryDoorbellOnOneLoginIsExtended(t *testing.T) {
++	g := newFakeGoogle(t)
++	defer play(t, "door").Stop()
++	defer play(t, "gate").Stop()
++
++	time.Sleep(3500 * time.Millisecond)
++
++	for _, device := range []string{"door", "gate"} {
++		if n := len(g.find(device + " ExtendRtspStream")); n < 2 {
++			t.Errorf("%s: expected repeated extensions, got %d", device, n)
++		}
++	}
++}
++
++func TestStopEndsOnlyItsOwnDoorbell(t *testing.T) {
++	g := newFakeGoogle(t)
++	door := play(t, "door")
++	defer play(t, "gate").Stop()
++
++	_ = door.Stop()
++
++	if calls := g.find("gate StopRtspStream"); len(calls) != 0 {
++		t.Errorf("stopping the door ended the gate: %v", calls)
++	}
++	if calls := g.find("door StopRtspStream"); len(calls) != 1 {
++		t.Errorf("the door's own stream was not ended: %v", calls)
++	}
++}
++
++// Producer.reconnect dials the new stream before it stops the old one.
++func TestReconnectDoesNotStopTheNewStream(t *testing.T) {
++	g := newFakeGoogle(t)
++	g.life = 5 * time.Minute  // no extensions, so the tokens stay as granted
++	before := play(t, "door") // granted door-ext1
++	after := play(t, "door")  // granted door-ext2
++	_ = before.Stop()
++	calls := g.find("door StopRtspStream")
++	defer after.Stop()
++
++	if len(calls) != 1 || !strings.HasSuffix(calls[0], "door-ext1") {
++		t.Errorf("reconnect ended the stream it had just opened: %v", calls)
++	}
++}
++
++// When the hour-long access token expires, one doorbell's redial replaces the
++// cached API. The other doorbell must still be able to renew its own token.
++func TestExtendSurvivesTokenRenewedByOtherDoorbell(t *testing.T) {
++	g := newFakeGoogle(t)
++	defer play(t, "door").Stop()
++
++	for _, api := range cache {
++		api.ExpiresAt = time.Now().Add(-time.Second)
++	}
++	defer play(t, "gate").Stop()
++
++	time.Sleep(1500 * time.Millisecond)
++
++	if len(g.find("door ExtendRtspStream")) == 0 {
++		t.Error("the door was not extended after the gate renewed the login")
++	}
++}
++
++// go2rtc runs Start in its own goroutine, so Stop can come first.
++func TestStopBeforeStartNeverExtends(t *testing.T) {
++	g := newFakeGoogle(t)
++	prod, err := Dial("nest:?client_id=id&client_secret=secret&refresh_token=refresh&project_id=project&device_id=door&protocols=RTSP")
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = prod.Stop()
++	_ = prod.Start()
++
++	time.Sleep(1500 * time.Millisecond)
++
++	if calls := g.find("door ExtendRtspStream"); len(calls) != 0 {
++		t.Errorf("a stopped stream was extended: %v", calls)
++	}
++}
+diff --git a/pkg/nest/session.go b/pkg/nest/session.go
+new file mode 100644
+index 0000000..ee7a182
+--- /dev/null
++++ b/pkg/nest/session.go
+@@ -0,0 +1,76 @@
++package nest
++
++import (
++	"sync"
++	"time"
++)
++
++// Google grants a Nest live stream for five minutes at a time. Unless it is
++// extended before then the camera simply stops sending and the producer has
++// to start over with a fresh GenerateWebRtcStream/GenerateRtspStream.
++
++// minExtendDelay guards against an expiry that is already inside the lead
++// window (or in the past), which would otherwise fire back-to-back.
++// A var so tests can run with millisecond lifetimes.
++var minExtendDelay = time.Second
++
++// session keeps one live stream alive by extending it `lead` before every
++// expiry, for as long as the extensions keep succeeding.
++type session struct {
++	lead   time.Duration
++	extend func() (expiresAt time.Time, err error)
++
++	mu    sync.Mutex
++	timer *time.Timer
++	done  bool
++}
++
++func newSession(expiresAt time.Time, lead time.Duration, extend func() (time.Time, error)) *session {
++	s := &session{lead: lead, extend: extend}
++	s.schedule(expiresAt)
++	return s
++}
++
++// Start schedules the first extension, unless the session is stopped already.
++func (s *session) Start(expiresAt time.Time) {
++	s.schedule(expiresAt)
++}
++
++func (s *session) schedule(expiresAt time.Time) {
++	delay := time.Until(expiresAt) - s.lead
++	if delay < minExtendDelay {
++		delay = minExtendDelay
++	}
++
++	s.mu.Lock()
++	defer s.mu.Unlock()
++
++	if s.done {
++		return
++	}
++	s.timer = time.AfterFunc(delay, s.run)
++}
++
++func (s *session) run() {
++	expiresAt, err := s.extend()
++	if err != nil {
++		// the stream will die at its expiry and the producer reconnects
++		return
++	}
++	s.schedule(expiresAt)
++}
++
++// Stop cancels any pending extension. Safe to call on a nil session.
++func (s *session) Stop() {
++	if s == nil {
++		return
++	}
++
++	s.mu.Lock()
++	defer s.mu.Unlock()
++
++	s.done = true
++	if s.timer != nil {
++		s.timer.Stop()
++	}
++}
+diff --git a/pkg/nest/session_test.go b/pkg/nest/session_test.go
+new file mode 100644
+index 0000000..9f2c2f5
+--- /dev/null
++++ b/pkg/nest/session_test.go
+@@ -0,0 +1,94 @@
++package nest
++
++import (
++	"errors"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++// fastClamp lets the tests use millisecond stream lifetimes.
++func fastClamp(t *testing.T) {
++	t.Helper()
++	old := minExtendDelay
++	minExtendDelay = time.Millisecond
++	t.Cleanup(func() { minExtendDelay = old })
++}
++
++// A session must keep extending itself for as long as Google keeps granting
++// extensions, not just once.
++func TestSessionExtendsRepeatedly(t *testing.T) {
++	fastClamp(t)
++	var calls atomic.Int32
++	const life = 40 * time.Millisecond
++	const lead = 10 * time.Millisecond
++
++	s := newSession(time.Now().Add(life), lead, func() (time.Time, error) {
++		calls.Add(1)
++		return time.Now().Add(life), nil
++	})
++	defer s.Stop()
++
++	time.Sleep(3*life + lead)
++
++	if n := calls.Load(); n < 3 {
++		t.Fatalf("expected at least 3 extensions, got %d", n)
++	}
++}
++
++// Once an extension fails the stream is going to die at its expiry; nothing
++// further should be attempted. The producer reconnect handles the rest.
++func TestSessionStopsAfterFailedExtend(t *testing.T) {
++	fastClamp(t)
++	var calls atomic.Int32
++	const life = 40 * time.Millisecond
++
++	s := newSession(time.Now().Add(life), 10*time.Millisecond, func() (time.Time, error) {
++		calls.Add(1)
++		return time.Time{}, errors.New("nest: wrong status: 404 Not Found")
++	})
++	defer s.Stop()
++
++	time.Sleep(4 * life)
++
++	if n := calls.Load(); n != 1 {
++		t.Fatalf("expected exactly 1 extension attempt, got %d", n)
++	}
++}
++
++// Stop must cancel a pending extension.
++func TestSessionStopCancelsTimer(t *testing.T) {
++	fastClamp(t)
++	var calls atomic.Int32
++	const life = 40 * time.Millisecond
++
++	s := newSession(time.Now().Add(life), 10*time.Millisecond, func() (time.Time, error) {
++		calls.Add(1)
++		return time.Now().Add(life), nil
++	})
++	s.Stop()
++
++	time.Sleep(2 * life)
++
++	if n := calls.Load(); n != 0 {
++		t.Fatalf("expected no extensions after Stop, got %d", n)
++	}
++}
++
++// An expiry that is already inside the lead window must not spin: the first
++// extension is delayed by at least minExtendDelay.
++func TestSessionNeverSchedulesInstantly(t *testing.T) {
++	var calls atomic.Int32
++
++	s := newSession(time.Now(), time.Minute, func() (time.Time, error) {
++		calls.Add(1)
++		return time.Now(), nil
++	})
++	defer s.Stop()
++
++	time.Sleep(minExtendDelay / 2)
++
++	if n := calls.Load(); n != 0 {
++		t.Fatalf("extension fired before minExtendDelay, calls=%d", n)
++	}
++}
