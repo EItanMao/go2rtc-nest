@@ -5,8 +5,8 @@ app:
 log:
   format: json                    # the plain format loses warnings that contain a masked login
 rtsp:
-  # Docker's internal address, so the streams stay off the home network
-  listen: "${NEST_LISTEN:172.17.0.1:18554}"
+  # reachable only on the container's own Docker networks: publish no ports
+  listen: ":18554"
 streams:
   front_door: ${NEST_FRONT_DOOR}
   front_gate: ${NEST_FRONT_GATE}

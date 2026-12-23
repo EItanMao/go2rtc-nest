@@ -16,21 +16,33 @@ lets it renew the Google login. The patch includes tests, which run in the build
 
 ## Use
 
-Add this service to the Frigate stack:
+Add this service and network to the Frigate stack:
 
 ```yaml
+networks:
+  doorbells:
+    internal: true
+
+services:
   nest-doorbells:
     image: ghcr.io/eitanmao/go2rtc-nest:1.9.14-nest1
     container_name: nest-doorbells
     restart: unless-stopped
-    network_mode: host
     read_only: true
     security_opt:
       - no-new-privileges:true
     environment:
-      NEST_FRONT_DOOR: ${NEST_FRONT_DOOR:?}
-      NEST_FRONT_GATE: ${NEST_FRONT_GATE:?}
+      NEST_FRONT_DOOR: ${NEST_FRONT_DOOR:?set NEST_FRONT_DOOR}
+      NEST_FRONT_GATE: ${NEST_FRONT_GATE:?set NEST_FRONT_GATE}
+    networks:
+      - default
+      - doorbells
 ```
+
+Then add `doorbells` to the networks of the `frigate` service, next to the ones
+it has. The network is internal, so it carries only the streams and leaves
+Frigate's default route alone. The `default` network gives this container its
+way out to Google. Publish no ports: the streams have no password.
 
 Set both variables in the stack's environment, never in this repository. Each is
 a go2rtc Nest source:
@@ -45,13 +57,12 @@ Frigate's own go2rtc then reads the streams:
 go2rtc:
   streams:
     front_door:
-      - rtsp://172.17.0.1:18554/front_door
+      - rtsp://nest-doorbells:18554/front_door
     front_gate:
-      - rtsp://172.17.0.1:18554/front_gate
+      - rtsp://nest-doorbells:18554/front_gate
 ```
 
-The container listens only on `172.17.0.1`, Docker's default internal address.
-Set `NEST_LISTEN` if yours is different. The image is for amd64.
+The image is for amd64.
 
 ## Credits
 
